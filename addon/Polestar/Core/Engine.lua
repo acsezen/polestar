@@ -4896,8 +4896,11 @@ end
 local function checked(s, g)
 	local m = ns.CharState().manual[guide.id]
 	local mark = m and m[Own.key(s, g)]
-	-- Old placement marks are not a player's answer to a manual task.
-	return mark == "tick" or (mark and guide.steps[s].goals[g].t ~= "task") or false
+	if mark == "tick" then return true end
+	if not mark then return false end
+	local goal = guide.steps[s].goals[g]
+	-- Old placement marks cannot answer a manual task or supply a missing hand-in item.
+	return goal.t ~= "task" and not Own.requiredPickup(s, g, goal)
 end
 
 -- The client's word for a standing (ns.StandingName), else its number.
@@ -5867,23 +5870,23 @@ function Own.usedQuestDone(s, g, goal)
 	return false
 end
 
--- The quests of the `turnin` goals at or after goal g of step s that ask for
--- the one item untied collect goal g gathers (QuestDB.Asks), each once: a
--- library book, whose quest the librarian offers only while the book is in
--- the bags (#4280). The collect is done once one of them is handed in: the
--- hand-in took the item. A `direct` or `repeatable` hand-in is left out: the
--- client never flags a repeatable completed, but questDone reads the
+-- The later `turnin` goals that ask for the one item gathered by the untied
+-- collect goal (QuestDB.Asks). A librarian offers the book's quest only
+-- while the book is in the bags (#4280). Handing in the quest consumes the
+-- item and completes the collect. Omit `direct` and `repeatable` hand-ins:
+-- the client never flags a repeatable completed, but questDone reads the
 -- session's hand-ins (turnedIn) too, so one round would collect every later
 -- round's item (the insignias handed in again and again). Nil for any other
--- goal, with no such hand-in, or without the quest database (read live,
--- remembered per goal once it has answered).
-Own.handInsFor = setmetatable({}, { __mode = "k" })
+-- goal, with no such hand-in, or without the quest database. Cache by layout
+-- so a new route cannot reuse the old hand-in step numbers.
 function Own.handInsOf(s, g, goal)
 	if goal.t ~= "collect" or goal.quest or not goal.item or (goal.count or 1) ~= 1 then return nil end
-	local hit = Own.handInsFor[goal]
-	if hit ~= nil then return hit or nil end
 	local Q = ns.QuestDB
 	if not (Q and Q.IsLoaded()) then return nil end
+	local layout = layoutOf(guide)
+	layout.handInsFor = layout.handInsFor or {}
+	local hit = layout.handInsFor[goal]
+	if hit ~= nil then return hit or nil end
 	hit = false
 	for t = s, #guide.steps do
 		local goals = guide.steps[t].goals
@@ -5892,16 +5895,22 @@ function Own.handInsOf(s, g, goal)
 			local q = later.quest
 			if later.t == "turnin" and q and not later.direct and not later.repeatable and Q.Asks(q, goal.item) then
 				hit = hit or {}
-				local seen = false
-				for _, h in ipairs(hit) do
-					if h == q then seen = true end
-				end
-				if not seen then hit[#hit + 1] = q end
+				hit[#hit + 1] = { step = t, goal = later }
 			end
 		end
 	end
-	Own.handInsFor[goal] = hit
+	layout.handInsFor[goal] = hit
 	return hit or nil
+end
+
+-- A required hand-in keeps its pickup live. A hand-in's `when` can depend
+-- on the pickup itself, so only check who it is for and whether it was skipped.
+function Own.requiredPickup(s, g, goal)
+	for _, handIn in ipairs(Own.handInsOf(s, g, goal) or NONE) do
+		if not handIn.goal.optional and not isSkipped(handIn.step)
+			and Guides.Matches(guide.steps[handIn.step].only, player) and goalApplies(handIn.goal) then return true end
+	end
+	return false
 end
 
 -- Whether untied collect goal g of step s (one item at a time) feeds a later
@@ -6041,8 +6050,8 @@ function Own.goalDoneLive(s, g, goal)
 		end
 		if Own.starterTaken(s, g, goal) then return true end
 		if Own.usedLaterDone(s, g, goal) or Own.usedQuestDone(s, g, goal) then return true end
-		for _, q in ipairs(Own.handInsOf(s, g, goal) or NONE) do
-			if questDone(q) then return true end
+		for _, handIn in ipairs(Own.handInsOf(s, g, goal) or NONE) do
+			if questDone(handIn.goal.quest) then return true end
 		end
 		return countState(goal)
 	elseif t == "buy" or t == "auction" then
@@ -6953,7 +6962,7 @@ local function place()
 				local soft = (t ~= "task" and isManual(goal)) or latchable(goal) or isBagCount(goal)
 				-- What an update added holds nothing (Own.passAdded passes it).
 				if open(s, g, goal) and not gated(goal)
-					and not (soft and (behind or now or ((s < lastOut or whole) and travel(t))))
+					and not (soft and (behind or now or ((s < lastOut or whole) and travel(t))) and not Own.requiredPickup(s, g, goal))
 					and not (here and travel(t)) and not (added and Own.goalAdded(added, s, goal)) then
 					passes = false
 					break
@@ -7228,7 +7237,7 @@ local function latchPassed(from, to)
 			Own.noteWaits(s)
 			local flown = not Own.goalsDone(s) and (Own.flightPassed(s) or Own.alreadyAcross(s))
 			for g, goal in ipairs(step.goals) do
-				if latchable(goal) and goalApplies(goal) and not checked(s, g)
+				if latchable(goal) and goalApplies(goal) and not checked(s, g) and not Own.requiredPickup(s, g, goal)
 					and (Own.ownDone(s, g, goal) or (flown and (goal.t == "goto" or goal.t == "fly"))) then
 					manualFor(guide.id, true)[s .. ":" .. g] = true
 				end
@@ -7256,7 +7265,9 @@ local function latchInStep(s, live)
 		-- reads done for a quest not taken yet (Own.abandonedByGuide). So does a
 		-- deposit: the item not in the bags yet is not an item put in the bank.
 		-- An item fetched again for each use is never latched (Own.refetch).
-		if ((isBagCount(goal) and (live or (t ~= "abandon" and t ~= "deposit"))) or (live and (t == "fly" or t == "hearth" or t == "enter" or t == "wait" or t == "buff" or t == "equip"))) and goalApplies(goal) and not checked(s, g) and not Own.refetch(s, g, goal) and Own.ownDone(s, g, goal) then
+		if ((isBagCount(goal) and (live or (t ~= "abandon" and t ~= "deposit"))) or (live and (t == "fly" or t == "hearth" or t == "enter" or t == "wait" or t == "buff" or t == "equip")))
+			and goalApplies(goal) and not checked(s, g) and not Own.refetch(s, g, goal)
+			and not Own.requiredPickup(s, g, goal) and Own.ownDone(s, g, goal) then
 			manualFor(guide.id, true)[s .. ":" .. g] = true
 		end
 	end
