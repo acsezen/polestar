@@ -45,9 +45,34 @@ Polestar.API.IsItemNeeded(itemID) -> boolean
 Polestar.API.PaintBagButton(button, bag, slot, link)
 Polestar.On(message, handler) -> handle
 Polestar.Off(handle)
+Polestar.UI.RegisterPackBrowseZones(packId, spec) -> boolean
 ```
 
 None of them needs the guide window: they work with it closed or hidden.
+
+### Zone rows in a community pack
+
+When available, `Polestar.UI.RegisterPackBrowseZones(packId, spec)` lets a
+pack group its existing guides in its own Browse list. It accepts a table
+with these fields.
+
+- `folder` names the existing guide folder to group.
+- `zone(guideId, player)` returns the display name for a guide's questing
+  zone, or nil to let the picker list the guide normally.
+- `stories(player, chapters)` returns a table keyed by zone name. Each
+  value is an ordered list of story records with a `title`, optional
+  searchable text in `search`, optional nested `branches` in the same
+  form, an optional `guides` list of associated chapter IDs, and optional
+  `minLevel` and `maxLevel` numbers for stories without playable chapters. The keys
+  of `chapters` are the original IDs available to this character in the
+  named folder and pack. Guide IDs let stories with a different primary
+  zone appear there even when their chapters start elsewhere.
+
+The picker computes the displayed level range from the eligible chapters.
+A zone row opens only its details. The chapter buttons open or continue the
+original guide IDs. The guide registry, saved tabs, and other picker views
+keep their existing behavior. Check for the method before calling it so
+the pack can also load on earlier versions.
 
 ### A guide your addon builds
 

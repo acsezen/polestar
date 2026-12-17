@@ -125,6 +125,8 @@ local category = "All"
 local view = "home" -- "home" | "current" | "recent" | "browse"
 local newTabMode = false
 local visibleIds = {} -- guide ids in the middle pane, top to bottom (arrow keys)
+local browseProviders, visibleZones = {}, {}
+local selectedZone, useGuideDetails
 local allCards = false -- "Show all N": every other open tab on Home, not three; this session
 -- Home's own selection: the line picked there this visit, else the top
 -- suggestion (homeTop); onHome while Home's list is what the hub shows.
@@ -644,6 +646,126 @@ function P.Entries(q, cat)
 	return out, #picked, counts
 end
 
+-- A community pack may project its playable guides into zones in its own
+-- Browse list. The registry, search outside that list, and tabs keep the
+-- original guide IDs. The provider returns a zone name for each chapter
+-- and the stories belonging to that zone for the current character.
+function UI.RegisterPackBrowseZones(pack, spec)
+	if type(pack) ~= "string" or type(spec) ~= "table" or type(spec.folder) ~= "string"
+		or type(spec.zone) ~= "function" or type(spec.stories) ~= "function" then return false end
+	browseProviders[PACK .. pack] = spec
+	P.Render()
+	return true
+end
+
+function P.BrowseEntries(q, cat)
+	local spec = browseProviders[cat]
+	if not spec then return P.Entries(q, cat) end
+	q = (q or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+	local entries, _, counts = P.Entries("", cat)
+	local player, side = playerInfo() or {}, UI.PlayerFaction()
+	local zones, byName, chapterHits, out, chapterById = {}, {}, {}, {}, {}
+	local folderAt, groupFolderId
+	local function zoneFor(name)
+		if not byName[name] then
+			local zone = { kind = "zone", id = cat .. "\0" .. name, title = name, chapters = {}, stories = {} }
+			byName[name] = zone
+			zones[#zones + 1] = zone
+		end
+		return byName[name]
+	end
+	local function addChapter(zone, entry)
+		local g = entry.guide
+		zone.chapters[#zone.chapters + 1] = entry
+		local lo, hi = ns.Guides.Levels(g, side)
+		if lo then zone.minLevel = min(zone.minLevel or lo, lo) end
+		if hi then zone.maxLevel = max(zone.maxLevel or hi, hi) end
+		if matches(g, q) then chapterHits[zone] = true end
+		if not zone.art or g.zoneName == zone.title then zone.art = g.zone end
+	end
+	for _, entry in ipairs(entries) do
+		local g = entry.guide
+		if g then
+			local name = g.folder == spec.folder and spec.zone(g.id, player)
+			if not name then
+				if matches(g, q) then out[#out + 1] = entry end
+			else
+				folderAt = folderAt or #out + 1
+				groupFolderId = groupFolderId or select(3, folderOf(g, side, side))
+				chapterById[g.id] = entry
+				addChapter(zoneFor(name), entry)
+			end
+		end
+	end
+	if not groupFolderId then return P.Entries(q, cat) end
+	for name, stories in pairs(spec.stories(player, chapterById) or {}) do
+		local zone = zoneFor(name)
+		zone.stories = stories
+		if #zone.chapters == 0 then
+			local added = {}
+			for _, story in ipairs(stories) do
+				for _, id in ipairs(story.guides or {}) do
+					local entry = chapterById[id]
+					if entry and not added[id] then
+						added[id] = true
+						addChapter(zone, entry)
+					end
+				end
+			end
+		end
+		if #zone.chapters == 0 then
+			for _, story in ipairs(stories) do
+				local lo, hi = story.minLevel, story.maxLevel
+				if lo then zone.minLevel = min(zone.minLevel or lo, lo) end
+				if hi then zone.maxLevel = max(zone.maxLevel or hi, hi) end
+			end
+		end
+	end
+	if q ~= "" then
+		local _, _, searchCounts = P.Entries(q, cat)
+		counts = searchCounts
+	end
+	table.sort(zones, function(a, b)
+		local first, second = a.minLevel or math.huge, b.minLevel or math.huge
+		if first ~= second then return first < second end
+		return a.title < b.title
+	end)
+	local shown = {}
+	for _, zone in ipairs(zones) do
+		local hay = zone.title:lower()
+		if not chapterHits[zone] then
+			for _, story in ipairs(zone.stories) do hay = hay .. "\n" .. (story.search or story.title):lower() end
+		end
+		local hit = true
+		for word in q:gmatch("%S+") do
+			if not hay:find(word, 1, true) then hit = false break end
+		end
+		if chapterHits[zone] or (hit and not questContext) then shown[#shown + 1] = zone end
+	end
+	if #shown > 0 then
+		local folder = { kind = "folder", text = spec.folder, count = #shown, id = groupFolderId }
+		table.insert(out, folderAt or #out + 1, folder)
+		for i, zone in ipairs(shown) do
+			zone.folder = folder
+			table.insert(out, (folderAt or #out + 1) + i, zone)
+		end
+	end
+	-- Restore any other folders in a pack that opted in for just one folder.
+	local previous, n = nil, 0
+	local result = {}
+	for _, entry in ipairs(out) do
+		if entry.kind == "folder" then
+			previous = entry
+		else
+			if previous ~= entry.folder then result[#result + 1] = entry.folder end
+			previous = entry.folder
+			n = n + 1
+		end
+		result[#result + 1] = entry
+	end
+	return result, n, counts, #shown
+end
+
 -- The id of the Browse folder a guide is listed under (every category, no
 -- search), or nil where it is not listed.
 function P.FolderOf(id)
@@ -902,6 +1024,14 @@ local function setSelected(id)
 end
 
 function P.Select(id)
+	if visibleZones[id] then
+		selectedZone = id
+		useGuideDetails = nil
+		P.Redraw()
+		return
+	end
+	selectedZone = nil
+	useGuideDetails = true
 	setSelected(id)
 	P.Redraw()
 end
@@ -909,6 +1039,7 @@ end
 -- The primary action on the selection: continue it where it is open, else
 -- load it (into a new tab when the menu came from the guide window's +).
 function P.LoadSelected()
+	if selectedZone then return end
 	local id = P.Selected()
 	if not id then return end
 	local tabs = tabsInfo()
@@ -1155,7 +1286,8 @@ local function rowClick(self, button)
 		if self.psIndex then cardMenu(self) elseif self.psGuide then P.guideMenu(self) end
 		return
 	end
-	if self.psGuide then P.Select(self.psGuide.id) end
+	if rawget(self, "psZone") then P.Select(self.psZone)
+	elseif self.psGuide then P.Select(self.psGuide.id) end
 end
 
 local function rowDoubleClick(self)
@@ -1269,6 +1401,7 @@ local NOTE_MIN = 24 -- a note with less room than this is left out
 -- title to show (P.Titles), else the guide's own. home: Home's row, { rule
 -- = a hairline over it, frac = an open tab's progress, index = that tab }.
 local function paintRow(r, g, note, width, title, home, suggested, browseRule)
+	r.psZone = nil
 	r.psGuide = g
 	r.psIndex = home and home.index or nil
 	r.psCard = r.psIndex and true or nil
@@ -1421,6 +1554,35 @@ local function paintRow(r, g, note, width, title, home, suggested, browseRule)
 		r.psTipLines[#r.psTipLines + 1] = { L["Right-click for tab options"], Theme.Accent() }
 	end
 	r:SetWidth(width)
+end
+
+local function zoneRange(zone)
+	local lo, hi = zone.minLevel, zone.maxLevel
+	if lo and hi and lo ~= hi then return lo .. "\226\128\147" .. hi end
+	return tostring(lo or hi or "")
+end
+
+local function paintZoneRow(r, zone, width, rule)
+	r.psZone, r.psGuide, r.psIndex, r.psCard = zone.id, nil, nil, nil
+	local sel = selectedZone == zone.id
+	r.Selected:SetShown(sel)
+	r.Bar:SetShown(sel)
+	r.Rule:SetShown(rule)
+	for _, part in ipairs({r.Check, r.Icon, r.Mini, r.Pct, r.Forever, r.Group, r.Suggest}) do part:Hide() end
+	if rawget(r, "Icon2") then r.Icon2:Hide() end
+	r.Note:SetText("")
+	r.Range:ClearAllPoints()
+	r.Range:SetPoint("LEFT", r, "LEFT", TEXT_X, 0)
+	r.Range:SetWidth(LEVEL_COL_W - 6)
+	r.Range:SetText(zoneRange(zone))
+	W.Color(r.Range, sel and "accent" or "textMuted")
+	r.Title:ClearAllPoints()
+	r.Title:SetPoint("LEFT", r, "LEFT", TEXT_X + LEVEL_COL_W, 0)
+	r.Title:SetWidth(max(40, width - TEXT_X * 2 - LEVEL_COL_W))
+	r.Title:SetText(zone.title)
+	W.Color(r.Title, "text")
+	r.psTip, r.psTipLines = zone.title, nil
+	r:SetSize(width, ROW_H)
 end
 
 -- A stable stretch of night sky per guide, so neighbours never look cloned.
@@ -2080,6 +2242,94 @@ local function setPrimary(b, on)
 	W.RepaintButton(b)
 end
 
+local function renderZoneDetails(d, zone, tabs)
+	local inner = DETAIL_W - 2 * DPAD
+	d.ZoneScroll = rawget(d, "ZoneScroll") or W.Scroll(d)
+	local scroll = d.ZoneScroll
+	local child = scroll.Child
+	scroll:SetPoint("TOPLEFT", d, "TOPLEFT", DPAD, -(ART_H + 16))
+	scroll:SetPoint("BOTTOMRIGHT", d, "BOTTOMRIGHT", -DPAD, DPAD)
+	scroll:Show()
+	child:SetWidth(inner)
+	d.Title:Show()
+	d.Title:SetText(zone.title)
+	local banner = ZoneArt.Banner and ZoneArt.Banner(zone.art)
+	d.Art.psDesat = banner and 0 or nil
+	if banner then
+		d.psArt = ZoneArt.Picture(d.Art, banner)
+	else
+		d.psArt = ZoneArt.Paint(d.Art, zone.art, nil, nil, 1)
+	end
+
+	scroll.Texts, scroll.Chapters = rawget(scroll, "Texts") or {}, rawget(scroll, "Chapters") or {}
+	local y, count = 0, 0
+	local function line(text, style, indent)
+		count = count + 1
+		local fs = scroll.Texts[count] or W.Text(child, "note", "text")
+		scroll.Texts[count] = fs
+		indent = indent or 0
+		fs:ClearAllPoints()
+		fs:SetPoint("TOPLEFT", child, "TOPLEFT", indent, -y)
+		fs:SetWidth(inner - indent - 14)
+		fs:SetJustifyH("LEFT")
+		fs:SetWordWrap(true)
+		W.Color(fs, style)
+		fs:SetText(text)
+		fs:Show()
+		y = y + fs:GetStringHeight() + 6
+	end
+	local levels = zoneRange(zone)
+	if levels ~= "" then line(L["Levels"] .. " " .. levels, "accent") end
+	if #zone.stories > 0 then
+		y = y + 6
+		line(L["Stories"], "accent")
+	end
+	local function storyLines(stories, indent)
+		for _, story in ipairs(stories) do
+			line(story.title, "text", indent)
+			if story.branches then storyLines(story.branches, min(indent + 12, 48)) end
+		end
+	end
+	storyLines(zone.stories, 0)
+	y = y + 10
+	if #zone.chapters > 0 then
+		line(L["Guide chapters"], "accent")
+	else
+		line(L["No guide chapters in this edition."], "textDim")
+	end
+	local open = {}
+	for _, tab in ipairs(tabs or {}) do open[tab.guideId] = true end
+	for i, entry in ipairs(zone.chapters) do
+		local b = scroll.Chapters[i]
+		if not b then
+			b = W.Button(child, "", function(self) load(self.psGuide.id, newTabMode and not self.psOpen) end, { height = 28 })
+			b:RegisterForClicks("LeftButtonUp")
+			b.Label:SetWordWrap(false)
+			scroll.Chapters[i] = b
+		end
+		local g = entry.guide
+		b.psGuide = g
+		b.psOpen = open[g.id]
+		b:ClearAllPoints()
+		b:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -y)
+		setButtonWidth(b, inner - 14)
+		b.Label:SetWidth(inner - 32)
+		local title = entry.title or g.title
+		W.SetButtonText(b, open[g.id] and (L["Continue"] .. DOT .. title) or title)
+		b.psTip = (open[g.id] and L["Continue"] or L["Load guide"]) .. DOT .. title
+		b:Show()
+		y = y + 33
+	end
+	for i = count + 1, #scroll.Texts do scroll.Texts[i]:Hide() end
+	for i = #zone.chapters + 1, #scroll.Chapters do scroll.Chapters[i]:Hide() end
+	W.SetScrollContent(scroll, y + 4, win:GetHeight() - ART_H - 16 - DPAD)
+	if scroll.psZone ~= zone.id then
+		scroll.psZone = zone.id
+		W.ScrollTo(scroll, 0)
+	end
+	P.detail = { zone = zone.title, range = levels, stories = zone.stories, chapters = zone.chapters }
+end
+
 -- A guide's credits: "By <author>" for ours ("By Polestar · Experimental"
 -- for one of its experimental guides); for a pack's guide "By <author> ·
 -- <pack title> <version> · <licence>" (an imported guide: "By <author> ·
@@ -2107,9 +2357,11 @@ local function renderDetails(byId, tabs, active)
 	local d = details
 	local inner = DETAIL_W - DPAD * 2
 	local id = P.Selected()
-	local g = id and byId[id]
+	local zone = selectedZone and visibleZones[selectedZone]
+	local g = not zone and id and byId[id]
 	local E = ns.Engine
 	local parts = { d.Star, d.Title, d.ProgLabel, d.ProgPct, d.Prog, d.FactRule, d.Scroll, d.Load, d.NewTab, d.Credits, d.Source, d.Mark, d.Tally }
+	if rawget(d, "ZoneScroll") then d.ZoneScroll:Hide() end
 	if not g then
 		d.Art.psDesat = nil
 		d.psArt = ZoneArt.Paint(d.Art, nil, nil, nil, 1)
@@ -2125,6 +2377,15 @@ local function renderDetails(byId, tabs, active)
 			f.Hit:Hide()
 		end
 		for _, t in ipairs(d.Rewards) do t:Hide() end
+		d.Pitch:Hide()
+		for _, fs in ipairs(d.ChoiceTexts) do fs:Hide() end
+		if zone then
+			d.EmptyTitle:Hide()
+			d.EmptyNote:Hide()
+			d.psReadFor = nil
+			renderZoneDetails(d, zone, tabs)
+			return
+		end
 		d.EmptyTitle:Show()
 		d.EmptyNote:Show()
 		P.detail = nil
@@ -2967,6 +3228,29 @@ local function renderHome(tabs, active, byId, openIndex, counts, width, sugg, wh
 	return y, nf, ng, nc
 end
 
+function P.UpdateBrowseZoneSelection(entries)
+	visibleZones = {}
+	for _, entry in ipairs(entries) do
+		if entry.kind == "zone" and (query ~= "" or not P.IsCollapsed(entry.folder.id)) then
+			visibleZones[entry.id] = entry
+		end
+	end
+	if selectedZone and not visibleZones[selectedZone] then selectedZone = nil end
+	if selectedZone or useGuideDetails or query ~= "" then return end
+	local id = uiState().pickerSelected
+	local first, matching
+	for _, entry in ipairs(entries) do
+		if visibleZones[entry.id] then
+			first = first or entry.id
+			for _, chapter in ipairs(entry.chapters) do
+				if chapter.guide.id == id then matching = entry.id break end
+			end
+			if matching then break end
+		end
+	end
+	selectedZone = matching or first
+end
+
 local function render()
 	local active = activeSection()
 	if not active then section = nil end
@@ -2997,7 +3281,8 @@ local function render()
 		end
 		if not shown then category = "All" end
 	end
-	local entries, n, counts = P.Entries(query, view == "browse" and category or "All")
+	local entries, n, counts, zoneCount = P.BrowseEntries(query, view == "browse" and category or "All")
+	P.UpdateBrowseZoneSelection(entries)
 	local total = 0
 	for c, k in pairs(counts) do if c ~= "Favorites" then total = total + k end end
 	W.ShellNav(win, navItems(counts, total), view == "browse" and category or nil, function(key)
@@ -3021,6 +3306,7 @@ local function render()
 				or string.format(L["%d results for \226\128\156%s\226\128\157"], n, query)
 		else
 			local parts = { n == 1 and L["1 guide"] or string.format(L["%d guides"], n) }
+			if zoneCount then parts[1] = zoneCount == 1 and L["1 zone"] or string.format(L["%d zones"], zoneCount) end
 			local mine = UI.PlayerFaction()
 			if mine then table.insert(parts, 1, ns.FactionName(mine)) end
 			local open = tabs and #tabs or 0
@@ -3123,7 +3409,18 @@ local function render()
 				inFolder = 0
 			elseif not (folds and P.IsCollapsed(e.folder.id)) then
 				inFolder = inFolder + 1
-				row(e.guide, tabNote(e.guide.id), e.title, inFolder > 1)
+				if e.kind == "zone" then
+					ng = ng + 1
+					local r = guideRow(ng)
+					paintZoneRow(r, e, width, inFolder > 1)
+					r:ClearAllPoints()
+					r:SetPoint("TOPLEFT", win.Body, "TOPLEFT", ROW_X, -y)
+					r:Show()
+					y = y + ROW_H
+					visibleIds[#visibleIds + 1] = e.id
+				else
+					row(e.guide, tabNote(e.guide.id), e.title, inFolder > 1)
+				end
 			end
 		end
 		-- Items, NPCs and quests that match, under the guides (UI/Lookup.lua).
@@ -3260,12 +3557,13 @@ end
 -- Searching: keep the selection among the results, so Enter loads what
 -- the list shows.
 local function selectFirstResult()
-	local sel = P.Selected()
+	local sel = selectedZone or P.Selected()
 	for _, id in ipairs(visibleIds) do if id == sel then return end end
 	if visibleIds[1] then P.Select(visibleIds[1]) end
 end
 
 function P.SetView(v)
+	selectedZone, useGuideDetails = nil, nil
 	view = v or "home"
 	section = nil
 	-- Back on Home, the pane starts on its top suggestion again.
@@ -3293,7 +3591,7 @@ function P.IsNewTabMode() return newTabMode end
 -- Arrow keys in the search box walk the visible guides.
 local function step(delta)
 	if #visibleIds == 0 then return end
-	local sel, at = P.Selected(), nil
+	local sel, at = selectedZone or P.Selected(), nil
 	for i, id in ipairs(visibleIds) do if id == sel then at = i end end
 	at = at and min(#visibleIds, max(1, at + delta)) or 1
 	P.Select(visibleIds[at])
@@ -3319,8 +3617,9 @@ local function onSearch(text)
 	if s and text ~= "" then section = nil end
 	-- A new search looks through every guide; a category picked while
 	-- searching narrows it.
-	if query == "" and text ~= "" then category = "All" end
+	if query == "" and text ~= "" and not browseProviders[category] then category = "All" end
 	query = text
+	useGuideDetails = nil
 	if not (win and win:IsShown()) then return end
 	if query ~= "" then view = "browse" end
 	W.ScrollTo(win.Scroll, 0)
@@ -3449,7 +3748,7 @@ local function build()
 				if view == "home" and (card or play) then return card or play end
 				for i, w in ipairs(rows) do
 					if ns.Gamepad.Within(w, win.Main) and w.psKey == nil and w ~= win.ThanksLink then
-						if w.psGuide and w.psGuide.id == P.Selected() then return i end
+						if (selectedZone and w.psZone == selectedZone) or (w.psGuide and w.psGuide.id == P.Selected()) then return i end
 						if w.psFolder then header = header or i else first = first or i end
 					end
 				end
