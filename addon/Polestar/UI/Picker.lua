@@ -3429,8 +3429,10 @@ local function render()
 			-- The header counts both: "1 guide · 8 in the Codex for “west”".
 			local codex = UI.LookupTotal and UI.LookupTotal() or 0
 			if codex > 0 and not newTabMode then
+				local results = n == 1 and L["1 guide"] or string.format(L["%d guides"], n)
+				if zoneCount then results = zoneCount == 1 and L["1 zone"] or string.format(L["%d zones"], zoneCount) end
 				W.ShellTitle(win, title, string.format(L["%s  \194\183  %d in the Codex for \226\128\156%s\226\128\157"],
-					n == 1 and L["1 guide"] or string.format(L["%d guides"], n), codex, query))
+					results, codex, query))
 			end
 		end
 		if n == 0 and not (query ~= "" and UI.LookupCount and UI.LookupCount() > 0) then
