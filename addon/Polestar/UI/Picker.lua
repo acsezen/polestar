@@ -701,13 +701,19 @@ function P.BrowseEntries(q, cat)
 	for name, stories in pairs(spec.stories(player, chapterById) or {}) do
 		local zone = zoneFor(name)
 		zone.stories = stories
-		if #zone.chapters == 0 then
-			local added = {}
-			for _, story in ipairs(stories) do
-				for _, id in ipairs(story.guides or {}) do
-					local entry = chapterById[id]
-					if entry and not added[id] then
-						added[id] = true
+		local added, hasLocal = {}, #zone.chapters > 0
+		for _, chapter in ipairs(zone.chapters) do added[chapter.guide.id] = true end
+		local linkedStories = (spec.linkRelatedChapters or not hasLocal) and stories or {}
+		for _, story in ipairs(linkedStories) do
+			for _, id in ipairs(story.guides or {}) do
+				local entry = chapterById[id]
+				if entry and not added[id] then
+					added[id] = true
+					if hasLocal then
+						-- Cross-zone links belong in the detail pane. The zone
+						-- range, artwork and location search come from local guides.
+						zone.chapters[#zone.chapters + 1] = entry
+					else
 						addChapter(zone, entry)
 					end
 				end
